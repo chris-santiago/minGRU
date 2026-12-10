@@ -14,12 +14,12 @@ zero), **`RotationMinGRU`** (state can track operations that don't
 commute, like composing permutations), **`GivensMinGRU`** (richer
 non-commuting state via rotations across 8-dimensional blocks instead of
 2D planes), and **`DeltaMinGRU`** (a per-head matrix associative memory
-updated by the delta rule — the most reliably trainable composer measured,
+updated by the delta rule; it is the most reliably trainable composer measured,
 and the recommended default when per-token state is free to grow). All
 five share one `mixer=` interface on `MinGRUBlock`/`MinGRUStack`, and all
 five optionally accept a time-aware decay term for
 irregularly-spaced sequences: a real-world gap between events, not just
-a token count (see "Time-aware decay," below). What each variant actually buys you, in measured
+a token count (see "Time-aware decay," below). What each variant adds, in measured
 accuracy, is below.
 
 ## Install
@@ -39,17 +39,17 @@ x = torch.randn(4, 10, 32)
 y, state = stack(x)   # (B, T, 32) -> (B, T, 256), per-block states
 ```
 
-The optional Triton scan backend is imported lazily on first use of a Triton-backed symbol, so `import mingru` works on CPU-only installs; the `MINGRU_SCAN` control and GPU path are documented on the docs site. On Linux the default PyPI torch bundles the matching Triton automatically; if your CUDA-capable torch came without it (`mingru.available()` reports this), `pip install "mingru-scans[triton]"` is an unpinned fallback. Full documentation, including the Givens & Delta composer deep dive and the Triton-scans deep dive, lives at <https://chris-santiago.github.io/minGRU/>.
+The optional Triton scan backend is imported lazily on first use of a Triton-backed symbol, so `import mingru` works on CPU-only installs; the `MINGRU_SCAN` control and GPU path are documented on the docs site. On Linux the default PyPI torch bundles the matching Triton automatically; if your CUDA-capable torch came without it (`mingru.available()` reports this), `pip install "mingru-scans[triton]"` is an unpinned fallback. The full documentation is at <https://chris-santiago.github.io/minGRU/>, including the Givens & Delta composer deep dive and the Triton-scans deep dive.
 
 ## GPU acceleration (fused Triton kernels)
 
-An optional Triton backend supplies fused forward+backward GPU kernels for all four scan primitives (`linear_scan`, `matrix_scan`, `matrix_affine_scan`, `parallel_scan_log`) plus an angle-fused rotation path for `GivensMinGRU`. It sits behind a zero-config dispatch seam set by `MINGRU_SCAN`: `auto` (default: use Triton when a CUDA GPU and a working Triton install are present, else the pure-PyTorch eager path), `eager`, or `triton` (force it). CPU-only installs never import Triton.
+An optional Triton backend supplies fused forward+backward GPU kernels for all four scan primitives (`linear_scan`, `matrix_scan`, `matrix_affine_scan`, `parallel_scan_log`) plus an angle-fused rotation path for `GivensMinGRU`. Dispatch to it needs no configuration and is controlled by `MINGRU_SCAN`: `auto` (default: use Triton when a CUDA GPU and a working Triton install are present, else the pure-PyTorch eager path), `eager`, or `triton` (force it). CPU-only installs never import Triton.
 
-The win is concentrated in the matrix/block ops. Measured on an NVIDIA L4 (torch 2.8.0+cu128, Triton 3.4.0), forward+backward the Triton kernels run 39x–168x faster than eager on `matrix_scan`/`matrix_affine_scan`, and the angle-fused `GivensMinGRU` backward cuts peak memory from 395 MB to 38 MB. The log-space `parallel_scan_log` is the exception. Its recompute-in-backward kernel is 0.70x–0.80x *slower* than eager forward+backward, so eager stays the right default for the baseline `MinGRU`/`SignedMinGRU` mixers. All 590 CPU-vs-GPU parity checks pass. `DeltaMinGRU`'s chunked-WY `forward` is not one of these scan ops: it has its own Triton kernel (forward trio + torch-composed backward, gated separately), but `torch.compile`, not this kernel, is the recommended CUDA path for `mixer="delta"`. A GPU probe found `torch.compile` recovers 68–89% of the available fusion headroom, while the kernel runs 1.85x–3.79x slower than compile on every probed shape; under `MINGRU_SCAN=auto` the kernel therefore engages only in a narrow region (long sequences, narrow head dims) extrapolated from one measured L4 cell, where it beat eager and saved ~3x memory at that cell, and stays eager everywhere else (see "Delta variant," below). Kernel design and the full benchmark tables are in the [Triton scan kernels explanation](https://chris-santiago.github.io/minGRU/explanation/triton-scans/) and `experiments/bench/` (`scan_bench.md`, `scan_memory.md`, `scan_parity.md`).
+The speedup is concentrated in the matrix/block ops. Measured on an NVIDIA L4 (torch 2.8.0+cu128, Triton 3.4.0), forward+backward the Triton kernels run 39x–168x faster than eager on `matrix_scan`/`matrix_affine_scan`, and the angle-fused `GivensMinGRU` backward cuts peak memory from 395 MB to 38 MB. The log-space `parallel_scan_log` is the exception. Its recompute-in-backward kernel is 0.70x–0.80x *slower* than eager forward+backward, so eager stays the right default for the baseline `MinGRU`/`SignedMinGRU` mixers. All 590 CPU-vs-GPU parity checks pass. `DeltaMinGRU`'s chunked-WY `forward` is not one of these scan ops: it has its own Triton kernel (forward trio + torch-composed backward, gated separately), but `torch.compile`, not this kernel, is the recommended CUDA path for `mixer="delta"`. A GPU probe found that `torch.compile` recovers 68–89% of the available fusion headroom, while the kernel runs 1.85x–3.79x slower than compile on every probed shape; under `MINGRU_SCAN=auto` the kernel therefore engages only in a narrow region (long sequences, narrow head dims) extrapolated from one measured L4 cell, where it beat eager and saved ~3x memory at that cell, and stays eager everywhere else (see "Delta variant," below). Kernel design and the full benchmark tables are in the [Triton scan kernels explanation](https://chris-santiago.github.io/minGRU/explanation/triton-scans/) and `experiments/bench/` (`scan_bench.md`, `scan_memory.md`, `scan_parity.md`).
 
 ## Benchmark validation
 
-The mixer family is validated on four accepted public benchmarks — S5 symmetric-group word problems, MQAR (multi-query associative recall), psMNIST (permuted-pixel MNIST), and an irregular-timestep pendulum-regression control — with a depth-matched classical `nn.GRU` control anchoring every comparison. This is a validation round, not a leaderboard entry. Cells are the fit count at each task's fixed bar (S5/MQAR/pendulum $n=36$, psMNIST $n=12$); on the generator tasks a "fit" is trainability at the bar, not length generalization. All numbers are the **L4 stratum** (NVIDIA L4, torch 2.8.0+cu128, Triton 3.4.0, `MINGRU_SCAN=triton`), never mixed with the CPU (torch 2.5.1) rows elsewhere in this README.
+The mixer family is validated on four accepted public benchmarks: S5 symmetric-group word problems, MQAR (multi-query associative recall), psMNIST (permuted-pixel MNIST), and an irregular-timestep pendulum-regression control. A depth-matched classical `nn.GRU` control anchors every comparison. This is a validation round, not a leaderboard entry. Cells are the fit count at each task's fixed bar (S5/MQAR/pendulum $n=36$, psMNIST $n=12$); on the generator tasks a "fit" is trainability at the bar, not length generalization. All numbers are the **L4 stratum** (NVIDIA L4, torch 2.8.0+cu128, Triton 3.4.0, `MINGRU_SCAN=triton`), never mixed with the CPU (torch 2.5.1) rows elsewhere in this README.
 
 | arm | S5 (`val128` $\ge 0.99$) | MQAR (`val_qacc` $\ge 0.99$) | psMNIST (`val_acc` $\ge 0.90$) | pendulum (`val_mse` $\le 0.0014$) |
 |---|---|---|---|---|
@@ -63,11 +63,11 @@ The mixer family is validated on four accepted public benchmarks — S5 symmetri
 | signed-delta | 0/36 | 36/36 | 12/12 | 36/36 |
 | gru | 0/36 | 0/36 | 3/12 | 36/36 |
 
-The read is a two-dial mechanism story: delta is the broadly dominant workhorse (associative recall, accumulation ordering, and — at Householder count $nh=4$ in the S5 probe — group composition), while givens is a narrow group-composition specialist (its only matched S5 fit is `signed-givens`, $1/36$). Pendulum is a positive control (all nine arms fit, so the decay channel is not discriminating there). Full per-task tables (raw and fit-only generalization, Fisher contrasts, the S5 $nh$ probe, and the hidden-256 gru-large grounding reference) are on the docs site's [Benchmark validation](https://chris-santiago.github.io/minGRU/explanation/benchmark-validation/) page, with the round-by-round ledger in `experiments/EXPERIMENTS.md`.
+The result is two mechanisms for different task structures, not a single winner: delta is the broadly dominant mechanism (associative recall, accumulation ordering, and, at Householder count $nh=4$ in the S5 probe, group composition), while givens is a narrow group-composition specialist (its only matched S5 fit is `signed-givens`, $1/36$). Pendulum is a positive control (all nine arms fit, so the decay channel is not discriminating there). The docs site's [Benchmark validation](https://chris-santiago.github.io/minGRU/explanation/benchmark-validation/) page has the full per-task tables (raw and fit-only generalization, Fisher contrasts, the S5 $nh$ probe, and the hidden-256 gru-large grounding reference); the round-by-round ledger is in `experiments/EXPERIMENTS.md`.
 
 ## What this shows
 
-Two word-problem tasks probe exactly the gaps above (full task/eval setup
+Two word-problem tasks probe the gaps above (full task/eval setup
 in "Reproducing," below):
 
 - **parity**: label each prefix of a bit string with its running XOR
@@ -75,11 +75,11 @@ in "Reproducing," below):
   holds on a 0: a transition coefficient of −1.
 - **S3**: label each prefix of a sequence of permutations of 3 objects
   (picture cups being swapped and rotated) with their net composition so
-  far (chance ≈ 0.17). Composition order matters, so this needs a
+  far (chance ≈ 0.17). Composition order matters, so solving it requires a
   transition that doesn't commute.
 
 Class names (used in the code) and probe/results names (used in the table
-below and in `probes.py`) don't match 1:1. Here's the bridge:
+below and in `probes.py`) don't match 1:1. This table maps one to the other:
 
 | module class (`mixer=`) | name in probes / results table | notes |
 |---|---|---|
@@ -113,19 +113,19 @@ directly), swapping the composer from a 2D rotation block to
 `GivensMinGRU` (`mixer="givens"`) raises fit reliability on the `S3-hier`
 task from 1 of 12 seeds to 8 of 12 (Fisher exact p ≈ 0.009), at a matched
 64-element per-token state and within +2.2% of full-stack parameters;
-though, like the other continuous composers here, it buys no attractor at
+though, like the other continuous composers here, it has no attractor at
 length and still decays by T=1024. See "The hierarchical task: S3-hier,"
 below, for the task's construction and the full cross-mechanism evidence
 table, and "Givens variant" for the mechanism and the measured decay,
 and "Delta variant" for the fuller two-axis picture against the
-delta-rule composer (`DeltaMinGRU`, `mixer="delta"`). That picture has
-since resolved into a recommendation conditioned on two axes rather
+delta-rule composer (`DeltaMinGRU`, `mixer="delta"`). The resulting
+recommendation is conditioned on two axes rather
 than a single winner: **state free to grow → `mixer="delta"` at
 native state is the promoted default** (the most reliable trained
 composer measured, on both CPU and GPU, with cost and memory that
 stay flat as state grows; see "Measured CPU cost" under "Delta
 variant"), while **state that must stay small (a matched 64-element
-budget) → `GivensMinGRU` remains decisively more reliable**, and its
+budget) → `GivensMinGRU` remains more reliable**, and its
 small-state fit cohort also extrapolates further at extreme lengths
 than the full-state delta cohort does. Full evidence for both
 branches is in "Givens variant" and "Delta variant," below, and at
@@ -141,7 +141,7 @@ train-length accuracy; every S3 minGRU-variant row uses the best-val@128
 checkpoint protocol ("Rotation variant," below), so the diagonal and
 rotation rows compare *mechanisms* under one selection procedure rather
 than mechanism-plus-protocol against mechanism. Base `minGRU` rows never
-reach the early-stop criterion and consume the full budget.
+reach the early-stop criterion and use the full budget.
 
 | task | model | layers | seeds | protocol | acc@64 | acc@256 | acc@512 | acc@1024 |
 |---|---|---|---|---|---|---|---|---|
@@ -157,28 +157,28 @@ reach the early-stop criterion and consume the full budget.
 | S3 | `minGRU-signed-tanh` (default) | 4 | 3 | best-val@128 | 0.997 | 0.908 | 0.769 | 0.574 |
 | S3 | **`minGRU-rotsnap`** | 1 | 8 | best-val@128 | 1.000 | 1.000 | 0.996 | 0.958 (exact-to-16x in 1/8 seeds) |
 
-The S3 diagonal rows tell a sharper story than "can't fit": the
+The S3 diagonal rows show more than a failure to fit. The
 decoupled `signed-tanh` fits S3 in-distribution (0.999 @64) through a
-bounded-depth shortcut and decays steadily with length — 0.732 @1024 at
-L=1, and depth doesn't rescue it (0.574 @1024 at L=4) — while the
+bounded-depth shortcut and decays steadily with length: 0.732 @1024 at
+L=1, and depth doesn't rescue it (0.574 @1024 at L=4). The
 rotation row holds near the exact automaton (0.958 @1024). The coupled
 legacy form fails to fit S3 at L=1 even under checkpoint selection:
 the one knob separating it from the `signed-tanh` row is the
 `|a_t| ≤ 1 − z_t` ceiling ("Signed variant," below), which makes every
-strong eigenvalue cost a second saturation. So the diagonal/rotation
-separation lives at length generalization, not training fit, exactly
+strong eigenvalue cost a second saturation. So the diagonal and rotation
+rows separate at length generalization, not at training fit, which is
 where the representability argument ("Expressivity limits," below)
-predicts it.
+predicts the separation.
 
 The deeper S3 diagonal cells carry high seed-to-seed variance (per-seed
 acc@256 spans 0.66-0.76 for `coupled=True` L=4 and 0.83-0.95 for
 `signed-tanh` L=4), so treat those means as indicative rather than
-tight. Earlier early-stop records for the coupled S3 rows, and detail
-on a train/eval generator-seeding fix applied across this table (seed 0
-unaffected), live in `experiments/EXPERIMENTS.md`.
+tight. `experiments/EXPERIMENTS.md` has the earlier early-stop records
+for the coupled S3 rows, and the details of a fix to train/eval generator
+seeding that was applied across this table (seed 0 unaffected).
 
 Base `MinGRU` (log-space) is measured at chance on both tasks, and
-depth doesn't move it: L=4 rows (3 seeds, round `base-mingru` in
+depth doesn't change that. L=4 rows (3 seeds, round `base-mingru` in
 `experiments/lab_results.jsonl`) match the L=1 rows above: parity
 0.516 @64 falling to 0.501 @1024, S3 0.222 @64 falling to 0.170 @1024.
 It cannot represent a −1 transition or a non-commuting one at any
@@ -233,7 +233,7 @@ the "vanilla" minGRU in the paper's Appendix A.
 |---|---|
 | `MinGRU` | one scan layer (log-space, positive states, `a_t ∈ (0,1)`); parallel `forward`, recurrent `step`; optional time-decay (`decay=`, `decay_rate=`, `log1p_delta=`) scales `a_t` only; see "Time-aware decay" |
 | `SignedMinGRU` | signed diagonal transitions (linear-space scan, `a_t ∈ (−1,1)`, unconstrained states); `coupled=False` (default, decoupled eigenvalue) or `coupled=True` (legacy reproduction); same API; same time-decay kwargs as `MinGRU` |
-| `RotationMinGRU` | 2x2 block rotation transitions (non-diagonal, matrix scan); `snap` grid manufactures exact-angle attractors; depth is a measured tradeoff, not a fixed limit (see "Rotation variant"); same API; same time-decay kwargs, scaling the whole 2x2 block (direction unaffected) |
+| `RotationMinGRU` | 2x2 block rotation transitions (non-diagonal, matrix scan); `snap` grid creates exact-angle attractors; depth is a measured tradeoff, not a fixed limit (see "Rotation variant"); same API; same time-decay kwargs, scaling the whole 2x2 block (direction unaffected) |
 | `GivensMinGRU` | k-dim block-rotation transitions (non-diagonal, `matrix_affine_scan`); each transition is a product of `rounds` brick-wall Givens layers per `block_size`-dim block, special-orthogonal and continuous (no snap); richer per-token maps than `RotationMinGRU`'s 2x2 at the same per-token state (see "Givens variant"); same API; same time-decay kwargs, scaling the whole block by a scalar (rotation unaffected) |
 | `DeltaMinGRU` | DeltaNet/DeltaProduct delta-rule mixer (`mixer="delta"`): per-head `d_k×d_v` associative-memory matrix state updated by `nh` generalized-Householder rank-1 corrections per token (kwargs `n_heads`, `nh`, `d_k`, `d_v`); parallel chunked-WY `forward` (`chunk_size` is a performance-only knob, results invariant), sequential `step` returns `(y_t, h_t)` since readout ≠ state (`carries_matrix_state=True`); state flattened `(B, n_heads·d_k·d_v)`, zero-init (no learned `h_0`); time-decay supported (Gated-DeltaNet-style per-token per-head scalar gate; the chunked-WY parallel `forward` is preserved via a decay-ratio change of variables, so `decay=None` stays bit-identical; decay-active forward is eager-only, `torch.compile` for CUDA); see "Measured CPU cost" under "Delta variant" for the measured step cost |
 | `linear_scan` | Hillis–Steele associative scan for `h_t = a_t·h_{t−1} + b_t` with signed scalar coefficients |
@@ -243,10 +243,10 @@ the "vanilla" minGRU in the paper's Appendix A.
 | `MinGRUStack` | input projection → N blocks → final LN; full state threading; `mixer=` is a `str` (applied to every block, unchanged) or a `list[str]` of length `n_layers` mixing types per block (e.g. one rotation block inside a signed/log stack); `mixer_kwargs` is the current flat dict for a `str` mixer, or `None`/a dict keyed by mixer type for a `list` mixer, applied to every block of that type (two blocks of the same type share one config); more than one `"rotation"` entry warns once per construction (STE-compounding, doesn't block construction) and proceeds, while multiple `"givens"` entries do **not** warn (the continuous Givens transition has no straight-through snap to compound); `decay_layers="all"` (default) or `"last"` selects which blocks receive the resolved kwargs' decay keys, positionally, whatever each block's type; `forward`/`step` take an optional `delta_t`, routed only to blocks whose mixer has decay enabled |
 
 `MinGRU` is deliberately atomic. A single layer's gates cannot condition on
-accumulated state (that is the parallelism trade); stacking recovers
-history-dependent gating with one level of indirection; layer *l*'s gates
-see layer *l−1*'s hidden states, and the block MLP supplies the
-cross-channel interaction the diagonal scan cannot (channel *i* never
+accumulated state (that is the cost of parallelism). Stacking recovers
+history-dependent gating with one level of indirection: layer *l*'s gates
+read layer *l−1*'s hidden states, and the block MLP supplies the
+cross-channel interaction that the diagonal scan cannot (channel *i* never
 touches channel *j* inside the recurrence). `RotationMinGRU`'s 2x2 blocks
 mix their own 2 channels internally, but not across blocks. The MLP still
 supplies interaction between blocks. Set `mlp_expansion=0` for scan-only
@@ -354,8 +354,8 @@ All exposed state is **real hidden state**, an output of `forward()` or
 - **Do not pass pre-activations.** The paper's reference code treats
   `h_0` as a pre-activation and applies `g` to it internally; this
   implementation does not. Passing a pre-activation here silently
-  double-applies `g` (~0.43 max error vs. 1e-5 when fixed): a real
-  footgun if you reuse the paper's chunked-carry pattern verbatim. For a
+  double-applies `g` (~0.43 max error vs. 1e-5 when fixed): an easy
+  mistake to make if you reuse the paper's chunked-carry pattern verbatim. For a
   learned initial state, use `learnable_h0=True` rather than passing a
   pre-activation through the call signature.
 - **Validation (log-space `MinGRU` only).** Strictly negative entries in
@@ -380,8 +380,8 @@ corresponding docstrings in the `mingru` package (`forward`, `step`, `log_g`).
 - **`log_g` gradient at 0.** This implementation uses a nested `where`
   instead of the paper's relu-guarded branch: value-identical everywhere,
   but it gives the correct gradient (`1/g(0) = 2`) at `x = 0` instead of
-  the relu guard's incorrect 0, which silently deadens any zero-initialized
-  parameter routed through it (e.g. `learnable_h0` at its default init:
+  the relu guard's incorrect 0, which silently zeroes the gradient of any
+  zero-initialized parameter routed through it (e.g. `learnable_h0` at its default init:
   no crash, no wrong output, the parameter just never trains). Full
   derivation is in the `log_g` docstring.
 - `step()` runs under `@torch.no_grad()` for every mixer. Training is
@@ -391,7 +391,7 @@ corresponding docstrings in the `mingru` package (`forward`, `step`, `log_g`).
   T=128: ~1e-5 for `MinGRU` (`logcumsumexp` accumulation), ~1e-7 for
   `SignedMinGRU` (no exp/log round-trip), ~1e-6 for `RotationMinGRU`, and
   ~1e-5 for `GivensMinGRU` (a product of `rounds` k×k blocks per step, so
-  more matrix accumulation than the single 2x2) — none exact by
+  more matrix accumulation than the single 2x2). None is exact by
   construction.
 
 ## The ladder: fading, flipping, turning, reading
@@ -407,12 +407,12 @@ thing.
 is: keep some fraction of what you had, blend in some of what you just
 saw. The fraction is always between 0 and 1, so old memory can only
 shrink toward new input. That's a moving average with an
-input-controlled blend, genuinely useful (it is most of what
+input-controlled blend, useful (it is most of what
 "context" means in practice), but it can *only* fade. Ask it whether
 it has seen an even or odd number of 1s and it's stuck: an average of
 what you saw carries no trace of even-versus-odd. Measured: chance on
-parity at any depth. ("Time-aware decay," below, is a different axis
-entirely: it makes this fading time-continuous, gated by the
+parity at any depth. ("Time-aware decay," below, is a different axis:
+it makes this fading time-continuous, gated by the
 real-world gap between events rather than by token count, and it
 composes with every rung above, scaling how fast existing memory fades
 between events without adding a new capability of its own.)
@@ -421,9 +421,9 @@ between events without adding a new capability of its own.)
 go negative: multiply the memory by −1 and it flips sign.
 Even-versus-odd is now trivial: flip on every 1, hold on every 0,
 read the sign at the end. The new capability is alternation: state
-that oscillates and cancels instead of only decaying. The subtlety the
+that oscillates and cancels instead of only decaying. The subtlety that the
 experiments surfaced is that *reachable in principle* isn't enough:
-the −1 has to be a place training naturally settles. That is why the
+the −1 has to be a place where training naturally settles. That is why the
 default parameterization matters: `tanh` saturates at exactly −1,
 while the legacy coupled form can approach but never reach it, and the
 shortfall compounds with sequence length.
@@ -437,10 +437,10 @@ don't commute (turn-then-flip lands somewhere different from
 flip-then-turn), so the arrow can carry the running composition of
 operations, like following three cups through a shuffle. The rung-2
 subtlety returns, sharper: the useful angles (a third of a turn, for
-three cups) are not places training naturally settles, so this variant
+three cups) are not places where training naturally settles, so this variant
 snaps its angles to an exact grid, which is also why the grid must
-contain the angles your problem needs. Whether depth can supply the
-feature extraction a single rung-3 layer lacks turns out to be a real
+contain the angles that your problem needs. Whether depth can supply the
+feature extraction that a single rung-3 layer lacks turns out to be a
 tradeoff, not a yes/no; see "Rotation variant," below.
 (`GivensMinGRU` occupies this same rung with a richer per-token map
 (k-dimensional block rotations instead of a single 2D plane), not a fifth
@@ -449,24 +449,24 @@ rung; see "Givens variant," below.)
 **Rung 4: memory that reads itself (a standard GRU).** Everything
 below shares one discipline: the update at step *t* is chosen by the
 input at step *t* alone, never by looking at the current memory. That
-discipline is the entire reason rungs 1–3 train in one parallel pass:
+discipline is the reason that rungs 1–3 train in one parallel pass:
 updates fixed in advance can be composed in any grouping, so a scan
 works. A GRU breaks the discipline: it reads its memory before
-deciding how to change it. That buys genuinely sequential computation
+deciding how to change it. That buys sequential computation
 (one layer solves both probe tasks at every length tested, and harder
-tasks this repo doesn't attempt), and it costs exactly the thing this
+tasks that this repo doesn't attempt), and it costs the thing that this
 repo exists to keep: each step must wait for the one before it.
 
 The ladder is not "worse to better." It's a menu of what you can
 afford: rungs 1–3 keep parallel training and each buys one specific
 new kind of memory; rung 4 buys the rest and pays with sequentiality.
-The probes in "What this shows" measure precisely these boundaries,
+The probes in "What this shows" measure these boundaries,
 and "Expressivity limits" below is the formal version of this picture.
 
 ## Expressivity limits
 
 - **Positive states (log-space variant).** Each `MinGRU` block's scan
-  output lives in `(0, ∞)` (the residual stream itself is signed). If
+  output is in `(0, ∞)` (the residual stream itself is signed). If
   hidden-state magnitude carries task signal, the halved per-dimension
   range is worth checking in a proxy run rather than assuming parity
   with a standard GRU. `SignedMinGRU` removes this constraint.
@@ -478,7 +478,7 @@ and "Expressivity limits" below is the formal version of this picture.
   throughout: **TC⁰** is the class of problems solvable by
   constant-depth parallel circuits: depth that does *not* grow with
   sequence length, which is exactly what a stack of parallel scans is.
-  **NC¹** is the strictly-harder-believed class needing depth that
+  **NC¹** is the class, believed to be strictly harder, that needs depth that
   grows logarithmically with input length; its complete problems, like
   composing arbitrary permutations of 5 elements (S5), are the
   canonical "inherently sequential" computations: the ones a true
@@ -510,15 +510,15 @@ and "Expressivity limits" below is the formal version of this picture.
   disjoint planes within a round commute; the stagger across rounds is
   what breaks commutativity, at fixed block size, so per-token cost
   stays linear in width rather than the O(d²) of a full SO(d)
-  transition. Two adjacent corrections the objection often carries:
+  transition. Two related corrections that the objection often calls for:
   parity is Z₂ (abelian) and is held at length by the signed
   *diagonal* mixer (0.994 @1024, n=6, worst seed 0.984), which needs an
   eigenvalue at −1, not non-commutativity (the delta-rule
   reimplementations record 0.851 and 0.810 @1024 on the same probe, n=3
   each, "Incumbent comparison" below); and S5 is not what non-diagonal
-  transitions unlock: it is NC¹-complete, a ceiling on this entire
+  transitions add: it is NC¹-complete, a ceiling on this entire
   fixed-depth class (previous bullet), while non-diagonal transitions
-  unlock the *solvable* groups inside TC⁰.
+  add the *solvable* groups inside TC⁰.
 
 ## Signed variant (`SignedMinGRU`)
 
@@ -537,18 +537,18 @@ a_t = (1 − z_t) ⊙ tanh(Linear_s(x_t))        # coupled=True (legacy)
 h_t = a_t ⊙ h_{t−1} + z_t ⊙ Linear_h(x_t)
 ```
 
-`coupled=True` is a bit-exact reproduction of the parameterization this
-module shipped before this update (identical parameter shapes and
+`coupled=True` is a bit-exact reproduction of the parameterization that this
+module shipped before the default changed (identical parameter shapes and
 construction order, so identical seeds give identical weights), kept as
-the one-flag legacy path.
+a legacy path behind one flag.
 
 **Why the default changed.** The coupled form imposes a ceiling
 `|a_t| ≤ 1 − z_t`: reaching the eigenvalue −1 that a task like parity
-needs asks the gate to *also* saturate (`z_t → 0`): one target value,
-two simultaneous saturations to pay for. That shows up as the
+needs also requires the gate to saturate (`z_t → 0`): one target value,
+two simultaneous saturations. That shows up as the
 length-generalization decay in the parity rows of "What this shows,"
 above. The decoupled form removes the ceiling entirely: `tanh`'s own
-asymptote is the eigenvalue's attractor (the value the gate settles
+asymptote is the eigenvalue's attractor (the value that the gate settles
 toward under training), so it needs only one saturation and reaches the
 target "for free," holding much closer to exact out to 4x-16x the
 training length. That is why `coupled=False` is now the default; the
@@ -557,8 +557,8 @@ previous parameterization remains exactly reproducible behind
 
 This decoupled mechanism is Grazzi et al.'s (ICLR 2025, *Unlocking
 State-Tracking in Linear RNNs Through Negative Eigenvalues*)
-negative-eigenvalue range, instantiated in minGRU's gate structure, a
-repo improvement, not an independent novelty claim (no incumbent
+negative-eigenvalue range, instantiated in minGRU's gate structure. It is an
+improvement to this repo, not an independent novelty claim (no incumbent
 comparison against Grazzi et al.'s own parameterization has been run
 here; see `experiments/SUMMARY.md`, Open work). The general motivation
 for negative eigenvalues also traces to Merrill, Petty & Sabharwal
@@ -593,7 +593,7 @@ The ladder's non-diagonal rung is implemented. See below.
 
 ## Rotation variant (`RotationMinGRU`)
 
-Completes the expressivity ladder. State is `n = hidden_size / 2`
+`RotationMinGRU` completes the expressivity ladder. State is `n = hidden_size / 2`
 independent 2D (planar) blocks; per block, the transition is a full
 2x2 affine map instead of a scalar one:
 
@@ -604,9 +604,9 @@ h_t = M_t @ h_{t−1} + b_t,     b_t = z_t ⊙ Linear_h(x_t)
 
 (`h_{t−1}`, `h_t`, `b_t` viewed as 2-vectors per block.) 2x2
 rotation/reflection matrices form a non-abelian group under
-composition (unlike scalar multiplication), so `RotationMinGRU` — built
+composition (unlike scalar multiplication), so `RotationMinGRU`, which is built
 on a non-commutative parallel scan, `matrix_scan` (Hillis–Steele over
-the 2x2 affine monoid) — can represent state-tracking automata over
+the 2x2 affine monoid), can represent state-tracking automata over
 non-abelian groups that no diagonal scan can, at any width. D3
 (isomorphic to S3, the smallest non-abelian group) embeds in O(2), so
 one layer exactly represents the S3 running-product task; see the
@@ -614,14 +614,14 @@ mechanism verification in `experiments/SUMMARY.md` (per-block matrices
 extracted from a trained model satisfy the D3 composition table to
 ~1e-4: a certifiable automaton, not an inferred one).
 
-The underlying idea, non-diagonal transitions from the orthogonal
-family unlocking non-abelian state tracking in a parallelizable linear
-RNN, is DeltaProduct's (Siems et al., NeurIPS 2025): they build
+The underlying idea is DeltaProduct's (Siems et al., NeurIPS 2025):
+non-diagonal transitions from the orthogonal family enable non-abelian
+state tracking in a parallelizable linear RNN. They build
 transitions as products of generalized Householder reflections (two
 reflections compose to a rotation) and demonstrate group state
 tracking including dihedral tasks. What is specific to this variant is
 the fixed 2x2 planar-block parameterization with an explicit angle
-head, the STE snap grid that manufactures attractors at exact group
+head, the STE snap grid that creates attractors at exact group
 angles, and the weights-level homomorphism certificate. Their
 transition rule is compared here at the mechanism level (see
 "Incumbent comparison (mechanism-level)," below), but no comparison
@@ -633,7 +633,7 @@ improvement over it.
 cycled across blocks), `theta_t` is quantized per block to an exact
 multiple of `2π/K` via a straight-through estimator (STE): forward uses
 the snapped angle, gradient passes through the pre-snap "soft" angle
-unchanged. This manufactures an attractor at exact group elements, the
+unchanged. This creates an attractor at exact group elements, the
 same role `tanh`'s asymptote plays for `SignedMinGRU`'s eigenvalue:
 without it (`snap=None`, a legitimate, documented ladder rung),
 continuous rotation angles have no attractor and drift under length
@@ -656,13 +656,13 @@ state-tracking targets need their own grid.
 How do you find your task's periods? Ask, for each repeatable
 operation in your data: *if this operation happens over and over,
 after how many repeats is the tracked state back where it started?*
-That count is a period the grid must cover. A toggle (on/off, sign
+That count is a period that the grid must cover. A toggle (on/off, sign
 flip) has period 2. A three-way cyclic swap has period 3. A running
 counter mod 7 (day of week, for example) has period 7. If several
 operations coexist, collect each one's period and cover them all (one
 `K` per period, or a single `K` equal to their least common multiple).
-And if nothing in your task ever cycles back exactly — states just
-grow, drift, or fade — then there's no period to snap to, and the
+And if nothing in your task ever cycles back exactly (states just
+grow, drift, or fade), then there's no period to snap to, and the
 rotation grid isn't the right tool for that part of the problem:
 that's what the fading (decay) and flipping (signed) rungs are for.
 
@@ -681,28 +681,28 @@ multi-seed means:
 All three depth-2 configurations land close to the L=1 reference;
 rotation×2 (two rotation blocks) still emits the multi-rotation
 warning below. Seed caveat: these are n=3 cells on a variant whose own
-n=8 run spans 0.859–1.000 @1024, so three seeds sit inside the
-demonstrated seed-noise band: read the table as "depth-2 stacks train
+n=8 run spans 0.859–1.000 @1024, so three seeds fall inside the
+demonstrated band of seed noise. Read the table as "depth-2 stacks train
 and stay in the L=1 reference's range," not as a ranking of the three
 configurations. Deeper homogeneous rotation stacks (L=4) are untested
 under this protocol and remain open. (Run history:
 `experiments/EXPERIMENTS.md`.)
 
-Depth-2 rotation stacks on the harder extract-then-compose task, and
-the cross-mechanism comparison they sit in, are covered in "The
-hierarchical task: S3-hier," below.
+"The hierarchical task: S3-hier," below, covers depth-2 rotation stacks
+on the harder extract-then-compose task and the cross-mechanism
+comparison that includes them.
 
 **Training protocol: best-val@128 selection + retry-on-flag.** The
 exact automaton is reachable but is **not** a stable attractor of
-standard training. Runs wander in and out of the exact solution over
-the course of optimization, and once train accuracy saturates the loss
-is blind to the difference between an exact solution and a decaying
+standard training. Runs enter and leave the exact solution during
+optimization, and once train accuracy saturates the loss
+no longer distinguishes an exact solution from a decaying
 shortcut. The validated protocol replaces early-stop with
 best-checkpoint selection by validation accuracy at a length *longer*
 than the training length (T=128 when training at T=64, not one of the
 eventual eval lengths, so it cannot leak into reported metrics),
 evaluated over the full step budget. A best-val@128 score below 1.0
-flags the run as failed and should be retried rather than trusted.
+marks the run as failed; retry it rather than trusting it.
 `probes.py`'s `CKPT=1` env var implements the selection half of this
 protocol:
 
@@ -715,12 +715,12 @@ CKPT=1 python probes.py S3 minGRU-rotsnap
 at every length out to 1024); the other 7 reach best-val@128 = 1.0 (no
 flag) yet still decay measurably at 4x-16x the training length (worst
 seed 0.859 @1024). The mean length-generalization numbers in "What this
-shows," above (1.000 @256, 0.996 @512, 0.958 @1024) are the honest
-average over all 8 seeds, including the non-exact ones, not a
-best-seed headline. Per the mechanism verification in
+shows," above (1.000 @256, 0.996 @512, 0.958 @1024) are the
+average over all 8 seeds, including the non-exact ones, not the
+best seed's result. Per the mechanism verification in
 `experiments/SUMMARY.md`, every seed, including the non-exact ones,
 contains a D3 representation readable off its weights; failed seeds
-are simply less exact, not missing the mechanism.
+are less exact, not missing the mechanism.
 
 The flag is therefore one-directional: best-val@128 < 1.0 reliably
 means retry, but the flag passing does **not** certify exactness at
@@ -746,7 +746,7 @@ best-val@128 checkpoint selection, `MAX_STEPS=1600`):
 
 `nh=1` cannot fit S3 (mean@64 = 0.419, in the diagonal/reflection chance
 band). A single reflection has determinant -1 on every application and
-cannot compose to the even-permutation elements S3 needs, matching
+cannot compose to the even-permutation elements that S3 needs, matching
 DeltaProduct's own representability theory. `nh=2` fits S3 on every
 seed and trains reliably with no retry protocol: all three seeds reach
 best-val@128 = 1.000 by step 200-300 (against the 1600-step budget) and
@@ -757,14 +757,14 @@ reference lands the exact solution in only 1 of 8 seeds and still needs
 the retry-on-flag protocol to separate that seed from the other 7,
 while `deltaproduct2`'s 3 of 3 seeds all land near-exactly without any
 retries (an unequal-sample comparison: n=3 vs. n=8, though the
-val@128-by-step-300 unanimity leaves little room for a seed-luck
-reading). On parity, both incumbent configurations show the same
+val@128-by-step-300 unanimity leaves little room to attribute the
+result to seed luck). On parity, both incumbent configurations show the same
 length-generalization inconsistency across seeds: `deltanet` mean@1024
 = 0.851 (per-seed range 0.730-1.000) and `deltaproduct2` mean@1024 =
 0.810 (per-seed range 0.692-1.000), both below this repo's recorded
 `signed-tanh` parity result (n=6, mean@1024 = 0.994, worst seed 0.984).
-Signed-tanh's tanh asymptote gives it a length-generalization
-attractor the delta rule's beta/k parameterization does not share
+Signed-tanh's tanh asymptote gives it an attractor for length
+generalization that the delta rule's beta/k parameterization does not have
 under this protocol.
 
 What the snap mechanism still uniquely provides: an exact solution when
@@ -777,7 +777,7 @@ table to ~1e-4; see above and `experiments/SUMMARY.md`).
 **Capacity disclosure.** At the shared `d_model=64`, parameter counts
 are `deltanet` 16,900 / `deltaproduct2` 25,480 vs. `RotationMinGRU`
 12,544 / `SignedMinGRU` 12,480. Both incumbent configurations carry
-more parameters than the minGRU variants they are compared against,
+more parameters than the minGRU variants that they are compared against,
 and `deltaproduct2` carries roughly 2x `deltanet`'s own count. More
 materially, both incumbent configurations carry a per-token state of
 `n_heads * d_k * d_v` = 1,024 elements (4 heads x 16 x 16), against 64
@@ -790,7 +790,7 @@ All of the above is budget-relative (1600-step budget, 3 seeds, this
 repo's harness and protocol only): it is not a claim about the
 incumbents' released systems, published training regimes, or published
 numbers, and it does not run in the other direction either: nothing
-here shows the minGRU variants would still lead at a larger budget or a
+here shows that the minGRU variants would still lead at a larger budget or a
 different protocol. (Run history: `experiments/EXPERIMENTS.md`.)
 
 **Alternatives tried and dropped.** Three other fixes were tested and
@@ -815,8 +815,8 @@ above.
 
 *(This section is the evidence base for the promoted `GivensMinGRU`
 mixer among others; "Givens variant," below, gives that mixer's own
-summary, mechanism, and costs without repeating this table. Protocol
-terms — best-val@128 selection, the retry flag — are defined under
+summary, mechanism, and costs without repeating this table. Two protocol
+terms, best-val@128 selection and the retry flag, are defined under
 "Rotation variant," above.)*
 
 **The task.** `S3-hier` (chance ≈ 1/6) is the harder of the repo's two
@@ -830,14 +830,14 @@ carry the previous one.
 `LATIN` is a fixed 6x6 Latin square (every symbol exactly once per row
 and column), so a single sub-token carries no information about the
 generator: the distribution of `g` given `a` alone, or `b` alone, is
-uniform, and no per-token shortcut exists. It is additionally verified
+uniform, and no per-token shortcut exists. It is also verified to be
 non-isotopic to both groups of order six (Z6 and S3): no relabeling of
 rows, columns, and symbols turns it into either group's Cayley table,
 so a rotation layer cannot absorb the lookup by relabeling its angle
 assignment the way it can for a plain group operation. (`VERIFY_LATIN=1`
 re-runs the import-time sanity check; `probes.py` documents the
 exhaustive offline isotopy verification.) Extraction is therefore
-genuine work that must happen *before* composition: the property the
+genuine work that must happen *before* composition: the property that the
 heterogeneous stacks below are built around.
 
 A worked sample, verbatim from `probes.make_s3_hier` (seed-0 training
@@ -858,7 +858,7 @@ first drawn pair happens to map to the identity, so the label holds at
 `MAX_STEPS=1600` unless noted (seeds per row as listed; every number
 budget-relative), multi-seed means. Rotation- and delta-bearing rows
 use best-val@128 checkpoint selection (val@384 where noted);
-signed-tanh and `GRU` rows use the early-stop protocol they are
+signed-tanh and `GRU` rows use the early-stop protocol that they are
 recorded under. The n=6 `minGRU-hetero-sr` row pools rounds
 `hetero-legB-v2` (seeds 0-2) and `hetero-loop-03-base-ext` (seeds
 3-5), same protocol:
@@ -877,35 +877,35 @@ recorded under. The n=6 `minGRU-hetero-sr` row pools rounds
 | `minGRU-rotsnap`, L=1 | 3 | 0.225 | 0.183 | 0.174 | 0.170 |
 | signed → rotation at 4x budget (`MAX_STEPS=6400`) | 3 | 0.890 | 0.658 | 0.570 | 0.502 |
 
-Homogeneous 2-layer signed-tanh wins in-budget fit among the
+Homogeneous 2-layer signed-tanh has the best in-budget fit among the
 rotation-family rows but shows the same length decay documented for
-`SignedMinGRU` above: a diagonal-scan approximation to a genuinely
+`SignedMinGRU` above: a diagonal-scan approximation to a
 non-commutative composition, not the exact automaton. The
 extract-then-compose rotation stack (signed → rotation) fits on one
 seed in six at the standard budget (best-val@128 0.988 on that seed)
-and sits near chance on the rest. Its n=6 mean hides a 0.186–0.535
+and stays near chance on the rest. Its n=6 mean averages over a 0.186–0.535
 per-seed spread @1024. Rotation-bearing configurations show
 a 0.86–1.0 per-seed spread at n=8 on plain `S3`. The large gaps here
 (fit vs. chance) are the trustworthy signal, not small differences
 between adjacent rows.
 
-The 4x-budget row's mean hides a split: one of three seeds finds the
+The 4x-budget row's mean averages over a split: one of three seeds finds the
 exact solution and generalizes to 0.9834 @1024 (the best
 length-generalization figure measured on `S3-hier`), while the other
 two don't. Best-val@128 correctly flags those two seeds (0.573, 0.763)
 as runs to retry, not trust. This is the same fast-but-unstable
 training dynamic already documented for plain `minGRU-rotsnap`,
-extending into the hetero stack's harder joint extract-and-compose
-optimization problem.
+extending into the hetero stack's harder optimization problem of
+extracting and composing jointly.
 
 Why the results split this way: composing first is hard to undo (a
-rotation layer fed raw sub-tokens builds a mixture nothing downstream
-is observed to take apart): a design rationale consistent with
-rotation→signed winning on plain `S3` (where tokens *are* the
-operations) and sitting at chance here, though the order effect is not
+rotation layer fed raw sub-tokens builds a mixture that nothing downstream
+is observed to take apart). That design rationale is consistent with
+rotation→signed scoring highest on plain `S3` (where tokens *are* the
+operations) and staying at chance here, though the order effect is not
 itself isolated from other differences between the two stacks. Why the
 working order still trains poorly is measured rather than
-hypothesized, as far as linear probes can see: the extractor is not
+hypothesized, as far as linear probes can show: the extractor is not
 the bottleneck on any recorded seed. On instrumented reruns, a linear
 probe decodes the pair's generator from layer-1 states at ≥0.95 within
 400–800 steps on every seed, including seeds that plateau
@@ -921,16 +921,16 @@ tested (one winner checkpoint, Gaussian perturbations, n=3 per scale;
 longer retrain budgets untested: round `hetero-loop-14-basin`).
 Auxiliary supervision or extractor-first schedules would target a
 coupling bottleneck that does not exist; best-val@128 remains the
-working tool: it hits 1.0 on runs that land the exact automaton and
+working tool: it reaches 1.0 on runs that land the exact automaton and
 flags the ones that don't.
 
 Swapping the composer mechanism makes the attribution causal. Keeping
 the signed extractor and replacing the snapped-rotation composer with
 a DeltaProduct-style nh=2 delta-rule layer (`hetero-sd2`, top table
 row) takes `S3-hier` fit from 1/6 seeds to 6/6 at the same budget
-(best-val@128 = 1.0 by step 500–1600, no retries, no seed lottery),
-while that same delta layer alone at L=1 sits at chance on all six
-seeds: the extract-then-compose depth split is still doing the work.
+(best-val@128 = 1.0 by step 500–1600, no retries, no dependence on a lucky seed),
+while that same delta layer alone at L=1 stays at chance on all six
+seeds: the depth split into extraction and composition is still required.
 The cost is exactness: the delta composer reaches 0.530 @1024 (n=6),
 rising to ≈0.60 at 4x budget (selected at val@384, a non-test length,
 since val@128 saturates once fit) and approaching an asymptote well
@@ -954,39 +954,39 @@ p ≈ 0.009 against the 2D rate), with three of the four misses
 near-fit (best-val@128 0.83–0.98) and one low seed.
 A rounds ablation at fixed block size attributes that gap to the coupling that breaks within-block commutativity, not to block size: with `rounds=1` (four disjoint, commuting 2D planes inside the 8D block) the composer fits 0/12, no better than the 2D composer, while the single staggered coupling layer of `rounds=2` recovers 6/12 and `rounds=3` reaches the 8/12 above (0/12 vs 8/12 p ≈ 0.0013; rounds 2 vs 3 inseparable, p ≈ 0.68; fit-only generalization unchanged across rounds: per-seed rows under `hetero-loop-19-rounds`). The delta rule
 shrunk to the same 64-element state fits 4/12 with chance plateaus on
-the misses (`hetero-sdm` above), so the full-size delta composer's
-6/6 owes much of its reliability to its 16x-larger state (1,024
+the misses (`hetero-sdm` above), so much of the reliability behind the
+full-size delta composer's 6/6 comes from its 16x-larger state (1,024
 elements per token, p ≈ 0.013 for the state-size effect; capacity
 disclosure above), though the Givens-vs-small-delta comparison
 itself (8/12 vs 4/12, p ≈ 0.22, unmatched composer parameters: 14,624
 vs 3,306) is suggestive rather than established. Fit quality is
 mechanism-independent: seeds that fit generalize equally under either
-composer (0.733 vs 0.739 @1024 fit-only means): the mechanisms
+composer (0.733 vs 0.739 @1024 fit-only means). The mechanisms
 differ in how often training finds a solution, not in how well the
-found solutions generalize. Among configurations that fit reliably,
+solutions that it finds generalize. Among configurations that fit reliably,
 the Givens-8 composer's fit-only profile (0.927 @512, 0.733 @1024;
 best seed 0.956/0.812) leads the full-size delta composer's
 (0.815/0.530 across its 6/6 fits); the homogeneous signed-tanh L=2
-row (0.620 @1024) sits close behind under its different (early-stop)
-protocol: per-seed rows, parameter counts, and Fisher tests in
+row (0.620 @1024) is close behind under its different (early-stop)
+protocol. Per-seed rows, parameter counts, and Fisher tests are in
 `experiments/EXPERIMENTS.md`.
 
 A lone rotation layer, rotation×2, rotation→signed, a lone delta-rule
-layer (`deltaproduct2`, L=1), and an unconstrained `GRU` all sit at or
-near chance on `S3-hier`: no single capability (depth alone, or a
+layer (`deltaproduct2`, L=1), and an unconstrained `GRU` all stay at or
+near chance on `S3-hier`. No single capability (depth alone, or a
 composition mechanism alone) is enough: extracting the pair and
 composing it non-commutatively both have to happen. Read together:
 homogeneous signed depth trains reliably and decays with length;
 composer reliability rises with per-token map richness within the
 rotation family and with state size within the delta family; and
 exactness at length remains unique to the snapped composer's rare
-winner (0.983 @1024). No continuous composer reached it. No configuration wins outright and no claim is
+winner (0.983 @1024). No continuous composer reached it. No configuration is best on every measure, and no claim is
 budget-independent: every number above is relative to the stated step
 budget, not a claim that any configuration solves `S3-hier`.
 
 ## Givens variant (`GivensMinGRU`)
 
-Enriches the non-commutative rung of the ladder without leaving it.
+`GivensMinGRU` stays on the non-commutative rung of the ladder and gives it a richer per-token map.
 `RotationMinGRU` gives each transition a single 2x2 planar rotation;
 `GivensMinGRU` builds each per-token transition from a product of Givens
 rotations acting on a `block_size`-dimensional block of state, a strictly
@@ -995,7 +995,7 @@ richer family of orthogonal maps at the same per-token state.
 **What a Givens rotation is.** A Givens rotation is the smallest possible
 rotation: it acts on one coordinate plane of a `k`-dimensional space and
 leaves the other `k−2` directions fixed: the identity matrix except for
-`cos`/`sin` entries in two rows. It is the atom of orthogonal structure:
+`cos`/`sin` entries in two rows. It is the basic unit of orthogonal structure:
 exactly orthogonal at every parameter value (no normalization step),
 determinant `+1`, one angle per plane. `RotationMinGRU` is already a Givens
 machine at `k = 2`: one plane, one input-dependent angle per token.
@@ -1008,9 +1008,9 @@ within a round commute; the stagger between rounds is what couples all
 eight dimensions. Products of enough Givens rotations reach all of SO(k),
 so three rounds are a deliberate budget, not a representational limit.
 The brick-wall mesh itself is the standard construction from the
-orthogonal/unitary-RNN literature — EUNN (Jing et al., 2017), built on the
+orthogonal/unitary-RNN literature: EUNN (Jing et al., 2017), built on the
 rectangular interferometer mesh of Clements et al. (2016), with the Givens
-rotation as described in Golub & Van Loan — borrowed deliberately: what is
+rotation as described in Golub & Van Loan. It is borrowed deliberately. What is
 new here is the input-dependent angles per token and the measured
 trainability result, not the factorization. The
 result stays continuous, stays exactly special-orthogonal, stays parallel
@@ -1018,8 +1018,8 @@ result stays continuous, stays exactly special-orthogonal, stays parallel
 `matrix_affine_scan`), and keeps the standard 64-element per-token state at
 the repo's `d_model`.
 
-**Where the richer map earns its place.** The extra structure is a
-*trainability* lever, not a jump in expressivity class: an 8D Givens
+**What the richer map changes.** The extra structure improves
+*trainability*, not the expressivity class: an 8D Givens
 product tracks the same solvable-group automata as a 2x2 rotation, and
 both remain below the state-dependent-gate line. What it changes is how
 often training finds a working composer. Within the rotation family, at
@@ -1030,10 +1030,10 @@ means, the delta-family comparison, and the map-richness argument) is
 tabulated under "The hierarchical task: S3-hier," above; this section covers the
 mechanism and its costs rather than restating that table.
 
-**The trade it does not escape.** Orthogonality buys norm preservation: no
+**The trade-off that it does not escape.** Orthogonality gives norm preservation: no
 amplitude decay across hundreds of compositions. But continuity still
 means no attractor: nothing pins a learned angle to the exact group
-element it approximates, so small angle errors compound with length
+element that it approximates, so small angle errors compound with length
 exactly as an unsnapped `RotationMinGRU`'s do, and accuracy still decays by
 `T = 1024`. Among seeds that fit, the givens8 composer holds 0.927 @512
 and 0.733 @1024 (best seed 0.956 / 0.812); pooled across all 12 seeds the
@@ -1050,12 +1050,12 @@ composer's 12,544: the map-richness gradient above costs +2.2% at the
 full stack, not a step change in capacity, so the fit-rate separation is
 not attributable to parameter count. Against the delta-rule composer
 shrunk to the same 64-element state (which fits 4 of 12 seeds), the
-comparison is parameter-unmatched (14,624 vs 3,306) and reads as
+composer parameters are unmatched (14,624 vs 3,306), and the comparison is
 suggestive only (p ≈ 0.22).
 
-Cost, packaged-mixer trainability, and the two-axis recommendation
-that follows from them now live under "Delta variant," below,
-alongside `DeltaMinGRU`'s own cost profile and GPU story.
+Cost, the trainability of the packaged mixer, and the two-axis recommendation
+that follows from them are covered under "Delta variant," below,
+alongside `DeltaMinGRU`'s own cost profile and GPU results.
 
 Practical differences from the other mixers: 3 linear heads (theta, z, h)
 vs. `RotationMinGRU`'s 4 / `SignedMinGRU`'s 3 (mind parameter-matched
@@ -1070,10 +1070,10 @@ covered in "Implementation notes," above.
 
 ## Delta variant (`DeltaMinGRU`)
 
-The promoted default when per-token state is free to grow. Where the
+`DeltaMinGRU` is the promoted default when per-token state is free to grow. Where the
 rotation family carries a per-token vector through a non-commutative
 scan, `DeltaMinGRU` carries a per-head `d_k×d_v` matrix as its state:
-a real associative memory, not a rotated vector, updated at each
+an associative memory, not a rotated vector, updated at each
 token by `nh` generalized-Householder rank-1 corrections. That is the
 DeltaNet (Yang et al., 2024) / DeltaProduct (Siems et al., NeurIPS
 2025) delta rule, implemented here as a packaged mixer rather than a
@@ -1101,10 +1101,10 @@ uncontended forward+backward step at `B = 128, T = 64` (min of three
 runs) costs 0.0577s for the chunked-WY delta against 0.1617s for the
 sequential delta step-loop and 0.9493s for the parallel-scan givens8
 transition; the givens8 arm reproduces the recorded 0.961s within
-~1.2%, so these rows sit on the recorded evidence scale. At `T = 1024`
+~1.2%, so these rows are on the same scale as the recorded evidence. At `T = 1024`
 the figures are 1.4541s / 19.9742s / 24.9996s. Sequentiality is not what
-makes a delta path cheap (the chunked parallel form beats the sequential
-loop 2.80x at T=64 and 13.74x at T=1024). The chunked-WY transform is
+makes a delta path cheap (the chunked parallel form is faster than the sequential
+loop by 2.80x at T=64 and 13.74x at T=1024). The chunked-WY transform is
 what does. Delta's per-token state is also a capacity knob independent
 of `d_model`, and cost/memory stay nearly flat as that state grows: a
 mechanism × state scaling probe (`experiments/bench/scaling_frontier.md`,
@@ -1112,33 +1112,31 @@ same pin) measures delta at 0.050s/419 MiB at state 64 rising only to
 0.077s/676 MiB at state 4096, while `GivensMinGRU` climbs from
 0.984s/887 MiB at state 64 to 70.6s/20.0 GiB at state 4096.
 
-**Packaged-mixer trainability: two rounds close the earlier open
-caveat.** An older note here read "no trainability run of the packaged
-chunked path is recorded"; two later rounds close that gap for the
-shipped `DeltaMinGRU`. A matched-state CPU round (`hetero-loop-20-pd64`,
+**Packaged-mixer trainability.** Two rounds record trainability runs of the
+shipped `DeltaMinGRU`'s packaged chunked path. A matched-state CPU round (`hetero-loop-20-pd64`,
 `hetero-loop-21-pd1024`, torch 2.5.1, 12 seeds/arm, `S3-hier`,
-best-val@128) trained the packaged mixer directly (bridge-verified
+best-val@128) trained the packaged mixer directly (verified by a delta-bridge selftest to be
 `state_dict`-compatible with the lab's oracle, forward parity
 ≤2.7e-6) and found: givens@64 8/12 fits, delta@64-matched 4/12, delta@1024
 12/12; neither matched-state contrast reaches significance at n=12
 (Fisher p=0.22 and p=0.09), but delta@1024 fits every seed at 1/16 the
 per-step cost and 0.57x the memory of givens@64. A 36-seed GPU campaign
 (`hetero-gpu36-sg8`/`pd64`/`pd1024`; torch 2.8.0+cu128, NVIDIA L4, triton
-3.4.0 — a separate stratum, never comparable to the CPU rows above)
+3.4.0; a separate stratum, never comparable to the CPU rows above)
 resolves the matched-state tie at larger sample size: givens@64 25/36 vs
 delta@64 10/36 (Fisher p=0.00084), while delta@1024 reaches 35/36 (vs
-givens@64, p=0.0030). Per-seed GPU wall time is parity across all three
-arms (~15-18s): Givens' Triton scan path erases the CPU-side 16x cost
-gap, so the GPU story is about reliability and state economics, not
-speed. Fit-only length generalization at 16x train length stays small-
-state-favoring on GPU too: givens 0.679, delta@64-matched 0.699, both
+givens@64, p=0.0030). Per-seed GPU wall time is about the same across all three
+arms (~15-18s): Givens' Triton scan path removes the CPU-side 16x cost
+gap, so on GPU the arms differ in reliability and state economics, not
+speed. Fit-only length generalization at 16x train length still favors
+small state on GPU: givens 0.679, delta@64-matched 0.699, both
 ahead of delta@1024's 0.570.
 
-**The resulting recommendation is conditioned on two axes, not one winner.** State free to grow → `mixer="delta"` at native state: the most reliable composer measured on either stratum (12/12 CPU, 35/36 GPU), flat cost in state size. State that must stay small (a matched 64-element budget) → `GivensMinGRU`: decisively more reliable at that budget on the stratum with the power to show it, and its small-state fit cohort extrapolates further at extreme length than the full-state delta cohort. Do not read delta@64's low pooled accuracy as "delta is less accurate": its trained models generalize like Givens' when they fit (matched-state fit-only 0.721 delta vs 0.733 givens at T=1024); the low pooled mean is a fit-rate artifact. Delta@1024 is in fact the most accurate arm at or near training length on both strata (CPU: 1.000@64/0.988@256; GPU: 0.984@64/0.971@256) and only trails on the long-extrapolation tail. On GPU, delta's recommended path is `torch.compile`: a fusion-headroom probe (`experiments/bench/gpu_delta_probe.md`, NVIDIA L4) found compile recovers 68-89% of available headroom. A hand-written Triton chunked-WY kernel now exists but does not reach compile-class speed (1.85x-3.79x slower than compile on every probed shape; a fully fused Triton backward was 8-12x slower and was reverted; the same relative gap holds on an A100, a separate stratum), so `MINGRU_SCAN=auto` engages it only in a narrow region (long sequences, narrow head dims) extrapolated from one measured L4 cell (B=128, nh=2, chunk_size=64, d_k=16, T=1024; batch size, nh, and chunk_size were not varied), where it beat eager (0.61x) and saved ~3x peak memory at that cell, and stays eager otherwise. Remaining caveat: no comparison against the incumbents' released tuned kernels has been measured. Full mechanism, tables, and Fisher statistics for both composers are at the docs site's [Givens & Delta deep dive](https://chris-santiago.github.io/minGRU/explanation/givens-delta/) and in `experiments/EXPERIMENTS.md` (rounds `hetero-loop-20-pd64`, `hetero-loop-21-pd1024`, `hetero-gpu36-*`).
+**The resulting recommendation is conditioned on two axes, not one winner.** State free to grow → `mixer="delta"` at native state: the most reliable composer measured on either stratum (12/12 CPU, 35/36 GPU), flat cost in state size. State that must stay small (a matched 64-element budget) → `GivensMinGRU`: more reliable at that budget on the stratum with the power to show it (25/36 vs 10/36, Fisher p=0.00084), and its small-state fit cohort extrapolates further at extreme length than the full-state delta cohort. Do not read delta@64's low pooled accuracy as "delta is less accurate": its trained models generalize like Givens' when they fit (matched-state fit-only 0.721 delta vs 0.733 givens at T=1024); the low pooled mean is a fit-rate artifact. Delta@1024 is the most accurate arm at or near training length on both strata (CPU: 1.000@64/0.988@256; GPU: 0.984@64/0.971@256) and only trails on the long-extrapolation tail. On GPU, delta's recommended path is `torch.compile`: a fusion-headroom probe (`experiments/bench/gpu_delta_probe.md`, NVIDIA L4) found that compile recovers 68-89% of available headroom. A hand-written Triton chunked-WY kernel now exists but does not reach compile-class speed (1.85x-3.79x slower than compile on every probed shape; a fully fused Triton backward was 8-12x slower and was reverted; the same relative gap holds on an A100, a separate stratum), so `MINGRU_SCAN=auto` engages it only in a narrow region (long sequences, narrow head dims) extrapolated from one measured L4 cell (B=128, nh=2, chunk_size=64, d_k=16, T=1024; batch size, nh, and chunk_size were not varied), where it beat eager (0.61x) and saved ~3x peak memory at that cell, and stays eager otherwise. Remaining caveat: no comparison against the incumbents' released tuned kernels has been measured. Full mechanism, tables, and Fisher statistics for both composers are at the docs site's [Givens & Delta deep dive](https://chris-santiago.github.io/minGRU/explanation/givens-delta/) and in `experiments/EXPERIMENTS.md` (rounds `hetero-loop-20-pd64`, `hetero-loop-21-pd1024`, `hetero-gpu36-*`).
 
-`DeltaMinGRU`'s time-decay support — a per-token gate on the carried
-matrix state, distinct from the other mixers' per-step scalar decay —
-is covered in "Time-aware decay," below.
+"Time-aware decay," below, covers `DeltaMinGRU`'s time-decay support:
+a per-token gate on the carried matrix state, distinct from the other
+mixers' per-step scalar decay.
 
 ## Time-aware decay
 
@@ -1146,21 +1144,13 @@ Every mixer above assumes evenly-spaced steps: one update per token,
 no notion of how much real time elapsed between events. `decay=` adds
 an optional per-event forgetting term so a gap between events shrinks
 whatever the recurrence was already going to keep, without touching
-how it injects new information. Available on all five mixers, and threaded through
+how it injects new information. It is available on all five mixers and is passed through
 `MinGRUBlock` / `MinGRUStack`. `DeltaMinGRU` supports it with a
 distinct mechanism: it gates its carried matrix state once per token
 rather than scaling a per-step transition (see the `DeltaMinGRU`
 bullet under "Mechanism" below, and the float32 note further down).
 
-What follows works mechanism-first: the transition math and the
-`delta_t` contract below, then two experiments: a channel ablation
-asking what the mechanism adds beyond just handing a model the raw
-time gaps as an input feature ("Does the decay mechanism add anything
-beyond a `delta_t` feature?" Short answer: the feature does most of
-the work; the mechanism adds a smaller, separately-measurable margin
-on top), and a recovery check showing what an unhelpful decay rate
-costs ("Recovery check"). Skip ahead to either if you want the
-evidence before the mechanism.
+The rest of this section covers the mechanism first: the transition math and the `delta_t` contract. Two experiments follow. A channel ablation measures what the mechanism adds beyond giving a model the raw time gaps as an input feature ("Does the decay mechanism add anything beyond a `delta_t` feature?"); the short answer is that the feature does most of the work and the mechanism adds a smaller, separately measurable margin on top. A recovery check shows what an unhelpful decay rate costs ("Recovery check"). Skip ahead to either if you want the evidence before the mechanism.
 
 **Mechanism.** Each step's transition coefficient is scaled by
 `gamma = exp(-lambda * f(delta_t))`, where `lambda >= 0` is a per-
@@ -1194,7 +1184,7 @@ decayed, in every mixer:
 Because `lambda >= 0` and `delta_t >= 0`, `gamma` is always in `(0,
 1]`: decay can only shrink the transition, never amplify it.
 
-**The `delta_t` contract.** `delta_t` is `(B, T)` or `(B, T, 1)` to `forward` (squeezed internally), `(B,)` or `(B, 1)` to `step`. `delta_t[:, t]` is the gap *preceding* event `t`. `delta_t = 0` gives `gamma = 1` exactly, no discount, and this holds at every position, **including `t = 0`**: there is no implicit "first event is exempt from decay" special case (see design notes, below); callers who want no decay at the start of a sequence pass `delta_t[:, 0] = 0` themselves. Negative entries are clamped to `0` with a once-per-module-instance warning (a data-quality event, not a hard error; the check runs on CPU tensors only; on CUDA it is skipped rather than forcing a host sync, though the clamp always applies). `log1p_delta=True` applies `log1p` before scaling by `lambda`, useful when raw gaps span orders of magnitude, compressing the range `lambda` needs to operate over. For `DeltaMinGRU` under float32, very large or `+inf` gaps (sentinel or corrupted timestamps) are handled correctly automatically: its chunked forward builds every decay ratio as a direct sum of the per-token log-decay over only the tokens that ratio spans, never as a difference of two running sums, so output stays finite, chunk-size invariant, and matching the sequential `step` oracle even when a gap saturates (the affected token's memory is fully wiped, exactly as the oracle wipes it at `gamma = 0`, and no other token is affected). When a gap is large enough to saturate, the module emits a once-per-instance warning naming `log1p_delta` (on CPU inputs only; the warning is skipped on CUDA to avoid a host sync). `log1p_delta=True` is then *recommended*, not required for correctness, if you want very large gaps to stay *distinguishable* from one another rather than all saturating to a full wipe: it maps the gap through `log1p` first (`1e10 -> ~23`), keeping distinct large gaps distinct. `step` and the signed, rotation, and Givens mixers are unaffected by large gaps. The float32 `mixer="log"` (`MinGRU`) forward is not: it accumulates decay in a running log-sum over the whole sequence, so its accuracy degrades as the running total of `lambda * f(delta_t)` grows, and a sanitized `+inf` gap in raw mode corrupts the rest of that sequence. Passing `log1p_delta=True`, or expressing gaps in units comparable to `1 / lambda`, keeps it accurate. Passing `delta_t` with decay disabled, or enabling decay without passing `delta_t`, both raise `ValueError` at call time.
+**The `delta_t` contract.** `delta_t` is `(B, T)` or `(B, T, 1)` to `forward` (squeezed internally), `(B,)` or `(B, 1)` to `step`. `delta_t[:, t]` is the gap *preceding* event `t`. `delta_t = 0` gives `gamma = 1` exactly, no discount, and this holds at every position, **including `t = 0`**: there is no implicit "first event is exempt from decay" special case (see design notes, below); callers who want no decay at the start of a sequence pass `delta_t[:, 0] = 0` themselves. Negative entries are clamped to `0` with a once-per-module-instance warning (a data-quality event, not a hard error; the check runs on CPU tensors only; on CUDA it is skipped rather than forcing a host sync, though the clamp always applies). `log1p_delta=True` applies `log1p` before scaling by `lambda`, useful when raw gaps span orders of magnitude, compressing the range that `lambda` needs to operate over. For `DeltaMinGRU` under float32, very large or `+inf` gaps (sentinel or corrupted timestamps) are handled correctly automatically: its chunked forward builds every decay ratio as a direct sum of the per-token log-decay over only the tokens that ratio spans, never as a difference of two running sums, so output stays finite, chunk-size invariant, and matching the sequential `step` oracle even when a gap saturates (the affected token's memory is fully wiped, exactly as the oracle wipes it at `gamma = 0`, and no other token is affected). When a gap is large enough to saturate, the module emits a once-per-instance warning naming `log1p_delta` (on CPU inputs only; the warning is skipped on CUDA to avoid a host sync). `log1p_delta=True` is then *recommended*, not required for correctness, if you want very large gaps to stay *distinguishable* from one another rather than all saturating to a full wipe: it maps the gap through `log1p` first (`1e10 -> ~23`), keeping distinct large gaps distinct. `step` and the signed, rotation, and Givens mixers are unaffected by large gaps. The float32 `mixer="log"` (`MinGRU`) forward is not: it accumulates decay in a running log-sum over the whole sequence, so its accuracy degrades as the running total of `lambda * f(delta_t)` grows, and a sanitized `+inf` gap in raw mode corrupts the rest of that sequence. Passing `log1p_delta=True`, or expressing gaps in units comparable to `1 / lambda`, keeps it accurate. Passing `delta_t` with decay disabled, or enabling decay without passing `delta_t`, both raise `ValueError` at call time.
 
 **Two modes**, set via `decay=`:
 
@@ -1260,7 +1250,7 @@ scaling its transition). `session-parity` (a running-XOR task that
 resets at session boundaries: gaps well above a threshold, vs. gaps
 well below it within a session) isolates the two channels under a
 fairness rule: every model gets the feature; only decay-enabled rows
-additionally get the mechanism. Three probe rows form a **channel
+also get the mechanism. Three probe rows form a **channel
 ablation**, not a head-to-head model comparison: feature channel only
 (`minGRU-signed-tanh`), mechanism channel only
 (`minGRU-signed-tanh-tdecay-mech`), and both channels together
@@ -1278,18 +1268,18 @@ other signed-tanh rows), 3 seeds (0, 1, 2), `decay="learnable"` at
 | session-parity | mechanism channel only (`minGRU-signed-tanh-tdecay-mech`) | 3 | 0.971 | 0.947 | never (full 1500-step budget, every seed) |
 
 **The feature channel does most of the work.** Isolating the mechanism
-channel alone shows this directly: it loses to feature-only on both
+channel alone shows this directly: it scores below feature-only on both
 accuracy axes (acc@64 0.971 vs. 0.998, acc@256 0.947 vs. 0.993) and
 never reaches the early-stop threshold within the standard 1500-step
 budget. A 4x-budget check (6000 steps, same 3 seeds) narrows the gap
 (acc@256 rises to a 0.975 mean) but doesn't close it and still never
-early-stops; the deficit looks structural, not simply an artifact of
+early-stops; the deficit looks structural, not an artifact of
 under-training. Removing the feature channel doesn't change the
 qualitative recovery-check picture either (below): the mechanism-only
 row's behavior there tracks the both-channels row closely.
 
-**Both channels together beats feature-only, modestly and with a
-disclosed confound**: it wins acc@256 on every matched seed (0.997 vs.
+**Both channels together score above feature-only, modestly and with a
+disclosed confound**: the combination has higher acc@256 on every matched seed (0.997 vs.
 0.990, 0.999 vs. 0.997, 0.998 vs. 0.992, though the ranges touch:
 both-channels' worst seed equals feature-only's best at the ledger's
 precision), converges to the early-stop threshold ~2.6x faster on
@@ -1299,21 +1289,21 @@ across seeds (mean 0.052-0.053): the mechanism settles on a timescale
 that separates the within-session gap range (`[0.1, 1.0]`) from the
 boundary range (`[50, 100]`) rather than drifting seed-to-seed. The
 both-channels row also carries extra per-channel rate parameters the
-feature-only row lacks, so its win is not the mechanism in isolation.
+feature-only row lacks, so its advantage cannot be attributed to the mechanism alone.
 
 Read the two comparisons together: **the feature and mechanism
 channels are complementary, not substitutable**, but asymmetrically
-so. The feature channel carries the both-channels win; the mechanism
+so. The feature channel accounts for most of the both-channels advantage; the mechanism
 channel underperforms on its own and adds a separately-measurable,
-smaller improvement on top of the feature, rather than standing in
-for it.
+smaller improvement on top of the feature, rather than replacing
+it.
 
 ### Recovery check: does an unhelpful decay rate anneal away?
 
-On plain parity — a task that never needs a reset, but with the exact
-`delta_t` distribution from session-parity supplied anyway — a
+Plain parity is a task that never needs a reset. When it is run with the exact
+`delta_t` distribution from session-parity supplied anyway, a
 well-behaved decay mechanism should settle near "don't decay." This
-checks that half, plus whether accuracy actually recovers to the
+check tests that half, plus whether accuracy recovers to the
 non-decay level (same protocol/seeds as above; `steps` omitted below
 since both rows converge in <=100 steps):
 
@@ -1332,7 +1322,7 @@ event, and session-parity's distribution puts roughly a dozen such
 gaps into a 256-step sequence, compounding to a large state loss by
 T=256 even though `lambda` looks small in isolation. Practical
 consequence: `decay_rate` (or its learnable init) is a real
-hyperparameter, not a knob training reliably anneals to zero on its
+hyperparameter, not a knob that training reliably anneals to zero on its
 own when a task doesn't need decay. Pick it with the task's actual
 gap distribution in mind.
 
@@ -1351,24 +1341,24 @@ Three things move monotonically and in lockstep with the per-boundary
 `gamma = exp(-R * ~4.3)` (0.98 at `R=0.005` down to 0.81 at
 `R=0.05`). The recovery gap closes as the init drops, essentially
 gone (~0.3pp) at `0.005`. The session-parity advantage thins in the
-other direction: every init beats the feature-only baseline at the
-mean, but the accuracy differences between inits sit within seed
-noise; what cleanly separates `0.05` is convergence speed (233 steps,
+other direction: every init scores above the feature-only baseline at the
+mean, but the accuracy differences between inits are within seed
+noise; what separates `0.05` is convergence speed (233 steps,
 vs. 467-633 at the smaller inits: the smallest init is slower than
-the baseline's 600). No single init gets both ends.
+the baseline's 600). No single init is best on both.
 
-The sweep also sharpens *why* training won't fix this for you: the
+The sweep also shows *why* training won't fix this for you: the
 learned rate moves **up but never down**. On session-parity, `lambda`
 climbs above its init at every `R` (e.g. 0.0050 → 0.0057, 0.0500 →
 0.0530): when decay helps fit the training sequences, the gradient
-signal exists and training uses it. On the recovery task it sits
-exactly at init at every `R`: over-decay's cost only materializes at
+signal exists and training uses it. On the recovery task it stays
+exactly at init at every `R`: over-decay's cost appears only at
 lengths beyond `T_train`, so the training objective contains no
 signal against it. The init is a prior that training refines in one
 direction only. Since the trend is smooth and monotone, the reliable
 way to set `decay_rate` is validation at your *target* sequence
-length (the same longer-length selection lesson as the checkpoint
-protocol above): around `0.05` when gaps are known-informative,
+length (the same lesson as the checkpoint
+protocol above, which selects at a longer length): around `0.05` when gaps are known-informative,
 `0.005–0.01` as the conservative default when unsure, and
 `decay=None` when they're known-irrelevant.
 
@@ -1378,7 +1368,7 @@ protocol above): around `0.05` when gaps are known-informative,
 defined in "What this shows" (seq2seq tagging with dense supervision,
 following Merrill et al.'s setup). Models train at T=64 and are
 evaluated at T=64 (in-distribution) and longer lengths (256/512/1024,
-length generalization): the length-gen columns are what separate
+length generalization): the length-generalization columns are what separate
 "expresses the recurrent solution" from "learned a depth-bounded
 shortcut for the training length."
 
@@ -1481,9 +1471,9 @@ accepted, negatives raise).
 
 ## Further reading
 
-Full per-seed evidence, the mechanism-verification detail, and the
-record of what was tried and dropped behind the numbers in this README
-live in `experiments/`:
+`experiments/` holds what is behind the numbers in this README: the full
+per-seed evidence, the detail of the mechanism verification, and the
+record of what was tried and dropped.
 
 - `experiments/SUMMARY.md`: curated synthesis (full multi-seed tables,
   the D3 mechanism-verification detail, what was tried and dropped, and
