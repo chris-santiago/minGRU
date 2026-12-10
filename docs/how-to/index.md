@@ -1,6 +1,6 @@
 # How-to guides
 
-Task-oriented recipes. Each assumes you have completed the [getting-started tutorial](../tutorials/getting-started.md).
+Task-oriented recipes. Each assumes that you have completed the [getting-started tutorial](../tutorials/getting-started.md).
 
 - [Choose a mixer](choose-a-mixer.md): pick `mixer=` from your state shape and per-token budget; CPU-only, no GPU needed.
 - [Control scan dispatch](control-scan-dispatch.md): force the eager or Triton backend via `MINGRU_SCAN`; a CUDA GPU is needed only to exercise the Triton path itself.

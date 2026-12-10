@@ -1,12 +1,12 @@
 # Your first delta model
 
-`DeltaMinGRU` departs from the other four mixers entirely: instead of a diagonal or rotation scan over a vector state, it carries a per-head **matrix** built by the DeltaNet/DeltaProduct delta rule, and it is the promoted default composer once your deployment can afford a state that is free to grow (see [Choose a mixer](../how-to/choose-a-mixer.md#the-two-axis-guidance)). This tutorial builds one, trains it, and teaches the two places it behaves differently from every mixer you have used so far: its `step` return shape, and how it reacts to irregular time gaps. Every step prints output so you can see it working.
+`DeltaMinGRU` differs in kind from the other four mixers: instead of running a diagonal or rotation scan over a vector state, it carries a per-head **matrix** that is built by the DeltaNet/DeltaProduct delta rule. It is the promoted default composer when your per-token state is free to grow (see [Choose a mixer](../how-to/choose-a-mixer.md#the-two-axis-guidance)). This tutorial builds one, trains it, and covers the two places where it behaves differently from every mixer that you have used so far: the shape of its `step` return, and how it reacts to irregular time gaps. Every step prints output so that you can see it working.
 
-This tutorial assumes you have completed [Getting started](getting-started.md) and [Two-layer stacks](two-layer-stacks.md): it reuses the list-`mixer` and type-keyed `mixer_kwargs` schema from the latter without re-explaining it. CPU is enough; no GPU or Triton install is required.
+This tutorial assumes that you have completed [Getting started](getting-started.md) and [Two-layer stacks](two-layer-stacks.md): it reuses the list-`mixer` and type-keyed `mixer_kwargs` schema from the latter without re-explaining it. CPU is enough; no GPU or Triton install is required.
 
 ## Step 1: Build a real delta model
 
-Pass `mixer=["signed", "delta"]` to put a `SignedMinGRU` extractor under a `DeltaMinGRU` composer, the same extract-then-compose shape as [Two-layer stacks](two-layer-stacks.md), swapped to the composer that is free to grow. `mixer_kwargs={"delta": {"n_heads": 4, "nh": 2}}` configures the composer: 4 associative-memory heads, 2 generalized-Householder micro-steps per token (DeltaProduct order 2).
+Pass `mixer=["signed", "delta"]` to put a `SignedMinGRU` extractor under a `DeltaMinGRU` composer, the same extract-then-compose shape as [Two-layer stacks](two-layer-stacks.md), with the composer whose state is free to grow. `mixer_kwargs={"delta": {"n_heads": 4, "nh": 2}}` configures the composer: 4 associative-memory heads, 2 generalized-Householder micro-steps per token (DeltaProduct order 2).
 
 ```python
 import torch
@@ -39,11 +39,11 @@ block 1 mixer: DeltaMinGRU
 block 1 state shape: (4, 1, 1024)
 ```
 
-The stack forwards exactly like a homogeneous one, `(B, T, input_size) → (B, T, d_model)`, but look at the delta block's state: `(4, 1, 1024)`, not `(4, 1, 64)`. Every other mixer's per-block state is `(B, 1, d_model)`. `DeltaMinGRU`'s is `(B, 1, n_heads * d_k * d_v)`: with `n_heads=4` and `d_k`/`d_v` defaulting to `d_model // n_heads = 16`, that is $4 \times 16 \times 16 = 1024$, sixteen times `d_model`. The composer's per-token state is genuinely a matrix, and it is decoupled from `d_model` by design.
+The stack forwards exactly like a homogeneous one, `(B, T, input_size) → (B, T, d_model)`, but look at the delta block's state: `(4, 1, 1024)`, not `(4, 1, 64)`. Every other mixer's per-block state is `(B, 1, d_model)`. `DeltaMinGRU`'s is `(B, 1, n_heads * d_k * d_v)`: with `n_heads=4` and `d_k`/`d_v` defaulting to `d_model // n_heads = 16`, that is $4 \times 16 \times 16 = 1024$, sixteen times `d_model`. The composer's per-token state is a matrix, and it is decoupled from `d_model` by design.
 
 ## Step 2: Train it on running parity
 
-Train the same running-parity task from [Getting started](getting-started.md) so you can watch the new mixer combination reach the same exact solution:
+Train the same running-parity task from [Getting started](getting-started.md) so that you can watch the new mixer combination reach the same exact solution:
 
 ```python
 import torch
@@ -95,9 +95,9 @@ step 250  loss 0.0002  acc 1.000
 step 300  loss 0.0002  acc 1.000
 ```
 
-The delta composer solves the task exactly, the same signature as the `signed`-only stack in Getting started, just with a richer composer underneath.
+The delta composer solves the task exactly, as the `signed`-only stack in Getting started does, with a richer composer in the stack.
 
-## Step 3: The trap: `step` does not always return one tensor
+## Step 3: `step` does not always return one tensor
 
 Getting started's Step 1 showed `layer.step(x_t)` returning a single tensor, the new hidden state. That is true for `MinGRU`, `SignedMinGRU`, `RotationMinGRU`, and `GivensMinGRU`. It is **not** true for `DeltaMinGRU`: its `step` returns a 2-tuple, `(y_t, h_t)`.
 
@@ -143,9 +143,9 @@ y_t (readout) shape: (4, 64)
 h_t (carried state) shape: (4, 1024)
 ```
 
-`carries_matrix_state = True` is the class attribute that names this: for every other mixer, the scanned state *is* the output, so `step` hands back one tensor doing both jobs. `DeltaMinGRU` breaks that coincidence honestly instead of hiding it. Its readout is $y_t = H_t^\top q_t$, a projection of the memory through the current query, while the carried state $h_t$ is the flattened memory matrix $H_t$ itself, shape `(B, n_heads * d_k * d_v)`. Readout and state differ in both value and shape (`(4, 64)` vs `(4, 1024)` above), so both have to come back.
+`carries_matrix_state = True` is the class attribute that records this difference. For every other mixer, the scanned state *is* the output, so `step` returns one tensor that serves as both. For `DeltaMinGRU` the two differ. Its readout is $y_t = H_t^\top q_t$, a projection of the memory through the current query, while the carried state $h_t$ is the flattened memory matrix $H_t$ itself, shape `(B, n_heads * d_k * d_v)`. Readout and state differ in both value and shape (`(4, 64)` vs `(4, 1024)` above), so `step` returns both.
 
-You will not normally call `delta_block.step` directly like this: `MinGRUBlock.step` and `MinGRUStack.step` (the ones you used in Getting started's Step 4) already normalize every mixer, including `"delta"`, to the same `(output, state)` convention, dispatching on `carries_matrix_state` internally. This step is only to show you what is underneath, so the tuple never surprises you if you do reach for the raw mixer.
+You will not normally call `delta_block.step` directly like this: `MinGRUBlock.step` and `MinGRUStack.step` (the ones that you used in Getting started's Step 4) already normalize every mixer, including `"delta"`, to the same `(output, state)` convention, dispatching on `carries_matrix_state` internally. This step only shows what happens beneath those wrappers, so that the tuple does not surprise you if you do call the raw mixer.
 
 ## Step 4: The capacity knobs
 
@@ -158,7 +158,7 @@ You will not normally call `delta_block.step` directly like this: `MinGRUBlock.s
 | `d_k` | per-head key/query dimension | `hidden_size // n_heads` |
 | `d_v` | per-head value dimension | `d_k` |
 
-Turn `n_heads`/`d_k`/`d_v` up when you need more associative-recall capacity; turn `nh` up when the task needs to compose higher-order permutations (a $k$-cycle needs $k-1$ reflections, so `nh` bounds how rich a group element the composer can represent per token). See [Choose a mixer: the three dials](../how-to/choose-a-mixer.md#the-three-dials) for the evidence behind each knob.
+Turn `n_heads`/`d_k`/`d_v` up when you need more associative-recall capacity; turn `nh` up when the task requires composing higher-order permutations (a $k$-cycle needs $k-1$ reflections, so `nh` bounds how rich a group element the composer can represent per token). See [Choose a mixer: the three dials](../how-to/choose-a-mixer.md#the-three-dials) for the evidence behind each knob.
 
 ```python
 import torch
@@ -194,11 +194,11 @@ Raising `nh` from 1 to 2 leaves the state size unchanged (still `1024`) but adds
 
 ## Step 5: Adding time decay
 
-`DeltaMinGRU` accepts the same `decay="fixed"`/`"learnable"` contract as every other mixer (see [Enable time decay](../how-to/enable-time-decay.md)), but it decays a different kind of state: the carried memory matrix $H$, gated once per token at the token boundary ($H \leftarrow \gamma_t H$) before that token's own writes land undecayed. Pass `delta_t`, the gap preceding each event, alongside `decay=`.
+`DeltaMinGRU` accepts the same `decay="fixed"`/`"learnable"` contract as every other mixer (see [Enable time decay](../how-to/enable-time-decay.md)), but it decays a different kind of state: the carried memory matrix $H$, gated once per token at the token boundary ($H \leftarrow \gamma_t H$) before that token's own writes are applied undecayed. Pass `delta_t`, the gap preceding each event, alongside `decay=`.
 
-One thing to expect before you run this: with a large enough gap, you will likely see a `UserWarning` about `delta_t` saturating the decay in float32. That is expected, not a bug: it means a gap was large enough (roughly $\lambda \cdot \Delta t > 10^4$) that the affected token's memory is fully wiped, correctly, but very large gaps become indistinguishable from each other in the internal computation. Pass `log1p_delta=True` at construction to compress large gaps and avoid it if you need gaps of very different sizes to stay distinguishable.
+Before you run this, expect a `UserWarning` about `delta_t` saturating the decay in float32 when a gap is large enough. The warning is not a bug. It means that a gap was large enough (roughly $\lambda \cdot \Delta t > 10^4$) that the affected token's memory is fully wiped, which is correct, but that very large gaps become indistinguishable from each other in the internal computation. If you need gaps of very different sizes to stay distinguishable, pass `log1p_delta=True` at construction to compress large gaps and avoid the warning.
 
-The example below feeds the *same* recurring token through the composer under two gap schedules, so any change in state norm is attributable to decay, not to the input changing: `gapped` inserts one huge gap before event 3; `control` uses `delta_t=0` throughout, which gives $\gamma = \exp(0) = 1$, i.e. no decay at all even though `decay="learnable"` is on.
+The example below feeds the *same* recurring token through the composer under two gap schedules, so that any change in state norm is attributable to decay and not to a change in the input: `gapped` inserts one huge gap before event 3; `control` uses `delta_t=0` throughout, which gives $\gamma = \exp(0) = 1$, i.e. no decay at all even though `decay="learnable"` is on.
 
 ```python
 import warnings
@@ -245,9 +245,9 @@ warnings raised: 1
 warning: delta_t gaps are large enough that lambda*delta_t exceeds 10000, saturating the gated float32 forward: the affected tokens fully wipe memory, but very large gaps become indistinguishable from one another. Pass log1p_delta=True or rescale delta_t to keep large gaps distinguishable.
 ```
 
-Read the two trajectories side by side. `control` accumulates monotonically and settles as the same token keeps writing into memory. `gapped` tracks `control` for the first three events, then the huge gap resets the norm from `1.462` back down to `1.383`, exactly the norm after the *first* event, and the following two entries (`1.458`, `1.462`) repeat the first two events' values exactly. The gap did not just shrink the state, it wiped it back to a fresh start, and the warning you were told to expect fired right on cue.
+Read the two trajectories side by side. `control` accumulates monotonically and settles as the same token keeps writing into memory. `gapped` tracks `control` for the first three events, then the huge gap resets the norm from `1.462` back down to `1.383`, exactly the norm after the *first* event, and the following two entries (`1.458`, `1.462`) repeat the first two events' values exactly. The gap did not only shrink the state: it reset the state to a fresh start, and the warning that you were told to expect fired.
 
-If your data has gaps of very different orders of magnitude and you need the decay to distinguish between a large gap and a huge one rather than saturating both to a full wipe, pass `log1p_delta=True`:
+If your data has gaps that span orders of magnitude, and you need the decay to distinguish a large gap from a huge one instead of saturating both to a full wipe, pass `log1p_delta=True`:
 
 ```python
 import warnings
@@ -275,7 +275,7 @@ warnings raised with log1p_delta=True: 0
 
 ## What you built
 
-You constructed a `["signed", "delta"]` stack with an explicit `n_heads`/`nh` budget, trained it to an exact solution on running parity, saw `DeltaMinGRU.step`'s honest `(y_t, h_t)` return where readout and carried state differ, sized the composer with its four capacity knobs, and turned on learnable time decay, including the float32 saturation warning it was always going to raise on a large gap.
+You constructed a `["signed", "delta"]` stack with an explicit `n_heads`/`nh` budget, trained it to an exact solution on running parity, saw that `DeltaMinGRU.step` returns `(y_t, h_t)` because readout and carried state differ, sized the composer with its four capacity knobs, and turned on learnable time decay, including the float32 saturation warning that a large gap raises.
 
 | Step | Result |
 |---|---|

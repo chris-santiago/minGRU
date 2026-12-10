@@ -1,6 +1,6 @@
 # Run the benchmarks
 
-This guide runs the Triton scan benchmarks from a repo checkout and reproduces the committed speedup and memory artifacts. It assumes a CUDA GPU (the timing and memory runs need one) and a checkout of the repository, not a `pip install`.
+This guide shows how to run the Triton scan benchmarks from a repo checkout and reproduce the committed speedup and memory artifacts. It assumes that you have a CUDA GPU (the timing and memory runs require one) and a checkout of the repository, not a `pip install`.
 
 For the accepted-benchmark task results (the mixer family's fit rates on S5, MQAR, psMNIST, and the pendulum control), see the [Benchmark validation](../explanation/benchmark-validation.md) page. This guide covers the scan-kernel speedup/memory microbenchmarks, a separate set of artifacts.
 
@@ -14,7 +14,7 @@ For the accepted-benchmark task results (the mixer family's fit rates on S5, MQA
 | `--bench` | Timing matrix: Triton vs eager vs `torch.compile`, per op and shape | `scan_bench.json` / `.md` |
 | `--memory` | `GivensMinGRU` angle-fused vs generic backward peak memory | `scan_memory.json` / `.md` |
 
-The script inserts the repo root on `sys.path` itself, so run it from anywhere in the checkout. On a machine with no CUDA device, `--check` loud-skips (it cannot compare against Triton); the timing and memory modes need a GPU to produce numbers.
+The script inserts the repo root on `sys.path` itself, so run it from anywhere in the checkout. On a machine with no CUDA device, `--check` skips and says so (it cannot compare against Triton); the timing and memory modes require a GPU to produce numbers.
 
 ## Step 1: Verify correctness first
 
@@ -44,7 +44,7 @@ This benchmarks each scan op at two shapes: a "lab" shape (`B=128, T=64`) and a 
 | `parallel_scan_log` (lab) | fwd+bwd | 0.70× (slower) |
 | `parallel_scan_log` (long-T) | fwd+bwd | 0.80× (slower) |
 
-The block-structured scans (behind `RotationMinGRU`/`GivensMinGRU`) are where Triton wins big. The elementwise `parallel_scan_log` (behind `MinGRU`/`SignedMinGRU`) is memory-bound and already cheap in eager form, so its Triton forward+backward is *slower*. Run those mixers with `MINGRU_SCAN=eager` (see [Control scan dispatch](control-scan-dispatch.md)).
+The block-structured scans (behind `RotationMinGRU`/`GivensMinGRU`) show the largest Triton speedups. The elementwise `parallel_scan_log` (behind `MinGRU`/`SignedMinGRU`) is memory-bound and already cheap in eager form, so its Triton forward+backward is *slower*. Run those mixers with `MINGRU_SCAN=eager` (see [Control scan dispatch](control-scan-dispatch.md)).
 
 ## Step 3: Measure the memory win
 

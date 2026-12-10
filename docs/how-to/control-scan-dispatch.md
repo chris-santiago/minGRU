@@ -1,6 +1,6 @@
 # Control scan dispatch
 
-The four scan functions (`parallel_scan_log`, `linear_scan`, `matrix_scan`, `matrix_affine_scan`) pick their backend at call time from the `MINGRU_SCAN` environment variable. This guide shows how to force a backend and what each mode guarantees. It assumes you have completed the [getting-started tutorial](../tutorials/getting-started.md).
+The four scan functions (`parallel_scan_log`, `linear_scan`, `matrix_scan`, `matrix_affine_scan`) pick their backend at call time from the `MINGRU_SCAN` environment variable. This guide shows how to force a backend and what each mode guarantees. It assumes that you have completed the [getting-started tutorial](../tutorials/getting-started.md).
 
 ## The three modes
 
@@ -33,7 +33,7 @@ print(parallel_scan_log(log_coeffs, log_values).shape)   # torch.Size([2, 5, 3])
 
 ## Require the Triton path
 
-Set `MINGRU_SCAN=triton` to make the Triton kernel mandatory: if a kernel is unavailable (no CUDA device, `triton` not importable, inputs on CPU, or no kernel registered for that op), the call raises `RuntimeError` instead of silently downgrading to eager. Use it in CI or a benchmark harness to prove the accelerated path is actually live.
+Set `MINGRU_SCAN=triton` to make the Triton kernel mandatory: if a kernel is unavailable (no CUDA device, `triton` not importable, inputs on CPU, or no kernel registered for that op), the call raises `RuntimeError` instead of silently downgrading to eager. Use it in CI or a benchmark harness to prove that the accelerated path is in use.
 
 ```python
 import os
@@ -51,7 +51,7 @@ RuntimeError: MINGRU_SCAN=triton requested for 'parallel_scan_log' but Triton is
 
 ## Understand `auto` (the default)
 
-`auto` is what you want in production: CUDA-resident inputs with a usable Triton kernel run on Triton; everything else (CPU tensors, a missing Triton module, an out-of-envelope shape, or an op with no kernel yet) falls through to the unchanged eager implementation. A fallback that happens **despite CUDA inputs** warns exactly once per process, naming the reason, so a silent performance cliff can't hide:
+`auto` is the mode for production. Inputs on a CUDA device that have a usable Triton kernel run on Triton. Everything else (CPU tensors, a missing Triton module, an out-of-envelope shape, or an op with no kernel yet) falls back to the unchanged eager implementation. A fallback that happens **despite CUDA inputs** warns exactly once per process and names the reason, so that a performance drop does not go unnoticed:
 
 ```
 UserWarning: MINGRU_SCAN=auto fell back to the eager scan implementation for 'parallel_scan_log' despite CUDA inputs: <reason>
@@ -72,7 +72,7 @@ An invalid value (anything other than `auto`/`eager`/`triton`) raises `ValueErro
 
 ## Handle decay-active `DeltaMinGRU`
 
-The three modes above govern the four scan ops. `DeltaMinGRU`'s time decay (`decay=`) sits on a separate seam with a narrower contract: there is no Triton kernel for decay yet (deferred), so a decay-active forward is eager-only no matter which mixer state size or head count you pick.
+The three modes above govern the four scan ops. `DeltaMinGRU`'s time decay (`decay=`) is dispatched separately, under a narrower contract: there is no Triton kernel for decay yet (deferred), so a decay-active forward is eager-only no matter which mixer state size or head count you pick.
 
 | `MINGRU_SCAN` | Decay-active `DeltaMinGRU` forward |
 |---|---|
@@ -98,10 +98,10 @@ RuntimeError: MINGRU_SCAN=triton requested for DeltaMinGRU's decay-active forwar
 
 `torch.compile` is the recommended CUDA path for `mixer="delta"`, with or without decay active; see [Choose a mixer](choose-a-mixer.md#the-three-dials) for the full GPU execution guidance.
 
-**This is delta-specific, not decay-general.** `RotationMinGRU` and `GivensMinGRU` also accept `decay=`, and their fused angle-scan Triton path threads decay through the forward and backward directly (a `has_decay` flag carried through the kernel), so `MINGRU_SCAN=triton` still runs on Triton for those two mixers with decay active. Only `DeltaMinGRU`'s decay path lacks a kernel today; nothing here forces eager on the other mixers.
+**This limit applies to delta only, not to decay in general.** `RotationMinGRU` and `GivensMinGRU` also accept `decay=`, and their fused angle-scan Triton path carries decay through the forward and backward directly (a `has_decay` flag carried through the kernel), so `MINGRU_SCAN=triton` still runs on Triton for those two mixers with decay active. Only `DeltaMinGRU`'s decay path lacks a kernel today; nothing here forces eager on the other mixers.
 
-For the float32 large-gap saturation behavior (`log1p_delta=`) and when to reach for `decay=` at all, see the README's "Time-aware decay" section and [Choose a mixer](choose-a-mixer.md#the-three-dials).
+For the float32 large-gap saturation behavior (`log1p_delta=`) and when to use `decay=` at all, see the README's "Time-aware decay" section and [Choose a mixer](choose-a-mixer.md#the-three-dials).
 
 ## You have now
 
-forced the eager or Triton backend per process, made the Triton path mandatory where you need proof it is live, know how `auto` decides and warns, and know why a decay-active `DeltaMinGRU` stays eager-only under `MINGRU_SCAN=triton` while `RotationMinGRU`/`GivensMinGRU` do not. For the GPU-side walkthrough, see [Triton on GPU](../tutorials/triton-on-gpu.md).
+forced the eager or Triton backend per process, made the Triton path mandatory where you need proof that it is in use, and you know how `auto` chooses a backend and when it warns, and why a decay-active `DeltaMinGRU` stays eager-only under `MINGRU_SCAN=triton` while `RotationMinGRU`/`GivensMinGRU` do not. For the GPU-side walkthrough, see [Triton on GPU](../tutorials/triton-on-gpu.md).
